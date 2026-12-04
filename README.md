@@ -1,4 +1,6 @@
 # Alibaba Cloud IaC & CI/CD Project
+
+> Status: Planning.
 > A production-like learning project, not a production-ready platform.
 
 ---
@@ -36,6 +38,9 @@ Build a repeatable deployment platform using:
 - Alibaba Cloud TableStore for Terraform state locking
 - Alibaba Cloud RDS PostgreSQL
 
+The final application is a simple shared notes board where users can
+view, add, and edit notes.
+
 ### Responsibilities
 
 | Tool | Responsibility |
@@ -45,7 +50,7 @@ Build a repeatable deployment platform using:
 | OIDC + RAM Roles | Provide temporary Alibaba Cloud credentials |
 | Docker Hub | Store versioned application images |
 | Docker Compose | Run the application on each ECS instance |
-| Application migrations | Create and update database tables |
+| Database initialization SQL | Create the initial notes table |
 
 Infrastructure changes and application releases are separate workflows.
 Updating application code does not require recreating ECS.
@@ -74,6 +79,7 @@ Updating application code does not require recreating ECS.
                            |
                            v
                     RDS PostgreSQL
+                       notes table
 
 ECS A / ECS B → EIPs → Docker Hub
 
@@ -95,8 +101,8 @@ Terraform → OSS State + TableStore Locking
 Multi-AZ initially applies to ECS and ALB. RDS availability depends on
 the selected edition and deployment configuration.
 
-Two small ECS instances do not automatically guarantee high availability.
-Each instance must have enough capacity to serve the application alone.
+Each ECS instance must have enough capacity to serve the application alone.
+Two ECS instances do not eliminate database or regional failure risks.
 
 ---
 
@@ -124,7 +130,10 @@ project/
 │   ├── app.py
 │   ├── requirements.txt
 │   ├── Dockerfile
-│   └── migrations/
+│   └── templates/
+│       └── index.html
+├── database/
+│   └── init.sql
 ├── compose.yml
 ├── scripts/
 │   └── deploy.sh
@@ -134,7 +143,7 @@ project/
         └── deploy.yml
 ```
 
-Bootstrap and sandbox use separate state keys.
+Bootstrap and sandbox use separate Terraform states.
 
 Commit Terraform dependency lock files.
 Do not commit credentials, private keys, state files, saved plans,
@@ -193,6 +202,8 @@ Terraform
 Requirements:
 
 - Restrict trust to the intended repository and branch or GitHub Environment.
+- Keep the workflow's audience and subject consistent with the trust policy.
+- Grant `id-token: write` only to jobs that need OIDC authentication.
 - Use least-privilege permissions.
 - Prefer separate plan, apply, and application deployment roles.
 - Avoid long-lived Alibaba Cloud AccessKeys in GitHub.
@@ -203,7 +214,7 @@ Requirements:
 - Enable OSS encryption and versioning.
 - Restrict access to state and locking resources.
 - Configure TableStore locking and verify it works.
-- Use separate keys for bootstrap and sandbox state.
+- Use separate state keys for bootstrap and sandbox.
 - Keep backend resources outside routine sandbox teardown.
 
 ### Expected Output
@@ -270,6 +281,8 @@ or backend configuration files.
 - VSwitches across two availability zones
 - Security Groups and rules
 
+Infrastructure CI/CD begins in this phase.
+
 ### Expected Output
 
 ```text
@@ -325,7 +338,7 @@ Resources:
 - Listener
 - Health Check
 
-Validate HTTP routing first.
+Validate routing using test containers first.
 
 Add a domain, certificate, and HTTPS listener before handling
 real credentials or sensitive data.
@@ -350,6 +363,9 @@ Stack:
 - Gunicorn to run Flask inside the container
 - Docker Compose
 
+Gunicorn is the application server inside the container, not an additional
+cloud service.
+
 Example response:
 
 ```json
@@ -367,7 +383,7 @@ Requirements:
 - Expose the deployed version.
 - Write logs to standard output and standard error.
 - Keep secrets out of source code and images.
-- Keep application state outside individual containers.
+- Keep persistent application data outside individual containers.
 
 ### Docker Hub
 
@@ -443,6 +459,9 @@ For updates, deploy one ECS instance at a time:
 The first deployment uses a bootstrap path because no previous
 healthy application version exists.
 
+Serialize application deployments. Check Cloud Assistant command completion
+and application health before reporting success.
+
 If an update fails, stop the rollout, restore the previous image
 where needed, and report the deployment as failed.
 
@@ -454,42 +473,101 @@ Git push updates the application without recreating ECS
 
 ---
 
-## Phase 7 - Add RDS PostgreSQL
+## Phase 7 - Add PostgreSQL and Shared Notes
 
 ### Goal
 
-Extend the application with a small database-backed feature.
+Connect the application to RDS PostgreSQL and build a simple shared notes board.
 
-Terraform provisions:
+### Infrastructure — Terraform
 
-- RDS PostgreSQL instance
-- Database and application account
-- Required private network access configuration
-- Backup settings and supported deletion protection
+- Provision an RDS PostgreSQL instance.
+- Create a database and application account.
+- Configure database permissions and private access from both ECS instances.
+- Configure backups and supported deletion protection.
+- Keep credentials out of Git and container images.
 
-Start with an affordable edition. Review multi-AZ database options
+Start with an affordable edition. Review database multi-AZ options
 and their cost separately from the ECS design.
 
-### Application Integration
-
-1. Verify private connectivity from both ECS instances.
-2. Inject database connection settings securely.
-3. Run a simple `SELECT 1` connection test.
-4. Add a feature for creating and listing messages.
-5. Manage table changes through application migrations.
-
-Run each migration once per release, not independently on both ECS instances.
-Use backward-compatible schema changes for rolling deployments.
-
-Keep database credentials out of Git and images.
 If Terraform manages passwords, treat the resulting state as sensitive.
 
-Application rollback does not automatically undo database migrations.
+### Database Initialization
+
+Store a small initialization script in `database/init.sql`.
+
+The script creates one `notes` table:
+
+| Column | Purpose |
+| --- | --- |
+| id | Unique note identifier |
+| content | Note text |
+| updated_at | Last update time |
+
+Initialization process:
+
+1. Verify private database connectivity from ECS.
+2. Execute the script from one ECS instance through the deployment workflow.
+3. Use a controlled initialization identity to create the table and grant permissions.
+4. Use `CREATE TABLE IF NOT EXISTS` so the initial script can be rerun.
+5. Verify the table exists before deploying the database-backed application.
+
+The runtime application account needs only the required data-access permissions.
+
+No migration framework is required for the initial schema.
+`CREATE TABLE IF NOT EXISTS` does not update an existing table's structure.
+
+### Simple Application
+
+Use Flask templates and plain HTML forms.
+No separate frontend framework is required.
+
+Features:
+
+- List shared notes.
+- Add a note.
+- Edit a note.
+- Display the serving instance and application version.
+
+Example page:
+
+```text
+Shared Notes Board
+-------------------------------
+
+New note:
+[ Hello from Alibaba Cloud   ]
+[ Save ]
+
+Saved notes:
+- Terraform deployment works!  [Edit]
+- Hello from ECS               [Edit]
+
+Served by: ecs-a
+Version: abc1234
+```
+
+Both ECS instances use the same PostgreSQL database.
+For simultaneous edits, the last saved update wins.
+
+Use parameterized SQL queries and validate note input.
+
+Authentication, real-time collaboration, and file uploads are outside scope.
+Restrict demo access to trusted sources because editing has no login protection.
+
+### Validation
+
+- Both ECS instances connect through the RDS private endpoint.
+- Notes created through one instance are visible through the other.
+- Notes can be edited successfully.
+- Notes persist after container replacement.
+- Initialization and deployment checks report database errors explicitly.
 
 ### Expected Output
 
 ```text
-Both application instances share data through private RDS connectivity
+Shared notes application behind ALB
+Two ECS instances sharing persistent data in PostgreSQL
 ```
 
 ---
@@ -515,8 +593,8 @@ Use after completing and verifying the project:
 
 Built an end-to-end IaC and CI/CD platform using Terraform, GitHub Actions,
 Docker, and Alibaba Cloud. Implemented OIDC-based cloud authentication,
-remote state management, multi-AZ ECS application hosting behind ALB,
-and automated container deployments with private PostgreSQL connectivity.
+remote state management, multi-AZ ECS hosting behind ALB, and automated
+container deployments for a shared notes application backed by PostgreSQL.
 
 ---
 
@@ -532,5 +610,7 @@ and automated container deployments with private PostgreSQL connectivity.
 - [ ] Application updates deploy one instance at a time.
 - [ ] Failed deployments are detected and rollback is tested.
 - [ ] RDS PostgreSQL is accessible privately from both ECS instances.
-- [ ] Database migrations run through a controlled release step.
+- [ ] Database initialization creates the notes table automatically.
+- [ ] Users can list, add, and edit shared notes.
+- [ ] Notes persist after application updates.
 - [ ] No routine manual infrastructure changes are required after bootstrap.
