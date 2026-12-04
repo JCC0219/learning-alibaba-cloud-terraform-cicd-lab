@@ -1,6 +1,4 @@
 # Alibaba Cloud IaC & CI/CD Project
-
-> Status: Planning.
 > A production-like learning project, not a production-ready platform.
 
 ---
@@ -15,12 +13,13 @@ Focus Areas:
 - Secure Cloud Authentication
 - CI/CD Automation
 - Cloud Networking
+- Object Storage
 - Container Deployment
 - Load Balancing
 - Database Connectivity
 
 The objective is to understand the complete deployment lifecycle without
-introducing Kubernetes.
+introducing Kubernetes or unnecessary application complexity.
 
 ---
 
@@ -34,12 +33,15 @@ Build a repeatable deployment platform using:
 - Docker and Docker Hub
 - Two Alibaba Cloud ECS instances across availability zones
 - Alibaba Cloud ALB
-- Alibaba Cloud OSS for Terraform state
+- Alibaba Cloud OSS for Terraform state and application images
 - Alibaba Cloud TableStore for Terraform state locking
 - Alibaba Cloud RDS PostgreSQL
 
-The final application is a simple shared notes board where users can
-view, add, and edit notes.
+The final application is a simple shared notes board:
+
+- View, add, and edit notes.
+- Display a few static images from OSS.
+- Show the serving instance and application version.
 
 ### Responsibilities
 
@@ -60,35 +62,48 @@ Updating application code does not require recreating ECS.
 ## Target Architecture
 
 ```text
-                       Internet
-                           |
-                           v
-                       Public ALB
-                           |
-               +-----------+-----------+
-               |                       |
-        Availability Zone A     Availability Zone B
-               |                       |
-             ECS A                   ECS B
-               |                       |
-        Docker Application      Docker Application
-               |                       |
-               +-----------+-----------+
-                           |
-                    Private Connection
-                           |
-                           v
-                    RDS PostgreSQL
-                       notes table
+                      User / Browser
+                         |       |
+              Page / API |       | Images via signed HTTPS URLs
+                         v       v
+                    Public ALB   OSS Image Bucket
+                         |       (Private)
+             +-----------+-----------+
+             |                       |
+      Availability Zone A     Availability Zone B
+             |                       |
+           ECS A                   ECS B
+             |                       |
+      Docker Application      Docker Application
+             |                       |
+             +-----------+-----------+
+                         |
+              Private DB Connection
+                         |
+                         v
+                  RDS PostgreSQL
+                     notes table
 
-ECS A / ECS B → EIPs → Docker Hub
+Both ECS Applications
+    └── Instance RAM Role → OSS Image Bucket
+        Generate short-lived signed URLs for the browser
 
-Terraform → OSS State + TableStore Locking
+Both ECS Instances
+    └── EIPs → Docker Hub
+
+
+Infrastructure Delivery (separate from application traffic)
+
+GitHub Actions → OIDC / RAM Role → Terraform
+                                      |
+                                      +── Provision Cloud Resources
+                                      +── OSS State Bucket (Private)
+                                      └── TableStore State Lock
 ```
 
 ### Initial Design
 
-- Create two ECS instances in different supported availability zones.
+- Deploy two ECS instances across supported availability zones.
 - Use small instance sizes appropriate for the application.
 - Each ECS has an EIP and the routing needed for public outbound access.
 - No NAT Gateway is planned.
@@ -96,12 +111,13 @@ Terraform → OSS State + TableStore Locking
 - Restrict ECS application ports to the required ALB backend traffic.
 - Prefer Cloud Assistant for administration and deployment.
 - Keep PostgreSQL accessible through its private endpoint only.
-- OSS is used only for Terraform state.
+- Use separate private OSS buckets for Terraform state and application images.
+- Grant the application access only to the image bucket.
 
 Multi-AZ initially applies to ECS and ALB. RDS availability depends on
 the selected edition and deployment configuration.
 
-Each ECS instance must have enough capacity to serve the application alone.
+Each ECS instance must be able to handle expected traffic independently.
 Two ECS instances do not eliminate database or regional failure risks.
 
 ---
@@ -132,6 +148,8 @@ project/
 │   ├── Dockerfile
 │   └── templates/
 │       └── index.html
+├── assets/
+│   └── images/
 ├── database/
 │   └── init.sql
 ├── compose.yml
@@ -155,7 +173,7 @@ or secret variable files.
 
 ### Goal
 
-Prepare everything GitHub Actions needs before deploying application infrastructure.
+Prepare authentication and remote state before deploying sandbox resources.
 
 Create through Terraform:
 
@@ -184,6 +202,8 @@ The first bootstrap run uses local state because the backend does not exist yet.
 After creating it, configure the OSS backend and migrate the bootstrap state.
 
 Keep local state secure during this process. Do not commit it.
+Bootstrap itself can be managed through Terraform; it does not require
+manually creating each resource in the console.
 
 ### Authentication
 
@@ -195,15 +215,13 @@ RAM Validates Issuer, Audience, and Subject
 Assume RAM Role
     ↓
 Temporary STS Credentials
-    ↓
-Terraform
 ```
 
 Requirements:
 
 - Restrict trust to the intended repository and branch or GitHub Environment.
-- Keep the workflow's audience and subject consistent with the trust policy.
-- Grant `id-token: write` only to jobs that need OIDC authentication.
+- Keep audience and subject conditions consistent with the workflow.
+- Grant `id-token: write` only to jobs that need OIDC.
 - Use least-privilege permissions.
 - Prefer separate plan, apply, and application deployment roles.
 - Avoid long-lived Alibaba Cloud AccessKeys in GitHub.
@@ -213,7 +231,7 @@ Requirements:
 
 - Enable OSS encryption and versioning.
 - Restrict access to state and locking resources.
-- Configure TableStore locking and verify it works.
+- Configure TableStore locking and test it.
 - Use separate state keys for bootstrap and sandbox.
 - Keep backend resources outside routine sandbox teardown.
 
@@ -230,7 +248,7 @@ Remote state and locking ready
 
 ### Goal
 
-Prepare environment configuration and provision networking through GitHub Actions.
+Prepare environment configuration and deploy networking through GitHub Actions.
 
 ### Variable Files
 
@@ -281,7 +299,28 @@ or backend configuration files.
 - VSwitches across two availability zones
 - Security Groups and rules
 
-Infrastructure CI/CD begins in this phase.
+Infrastructure CI/CD begins in this phase:
+
+```text
+Pull Request
+    ↓
+Format Check → Validate → Plan for Trusted Changes
+    ↓
+Review
+
+Merge to Main
+    ↓
+Generate and Save Plan
+    ↓
+Approval
+    ↓
+Apply the Saved Plan
+```
+
+- Do not expose cloud credentials to untrusted pull request code.
+- Protect plan artifacts because they can contain sensitive data.
+- Use state locking and serialize infrastructure operations.
+- Configure deployment approval protection where available.
 
 ### Expected Output
 
@@ -291,7 +330,45 @@ Repeatable environment configuration and multi-AZ network ready
 
 ---
 
-## Phase 3 - Deploy ECS and Install Docker
+## Phase 3 - Prepare OSS Static Images
+
+### Goal
+
+Prepare a few static images for the application without adding upload features.
+
+### Infrastructure — Terraform
+
+- Create a private OSS bucket for application images.
+- Keep it separate from the Terraform state bucket.
+- Enable encryption and block anonymous public access.
+- Prepare an ECS instance RAM Role with read access to application images only.
+
+### Image Deployment
+
+- Store a few small project-owned images in `assets/images`.
+- Upload them through a GitHub Actions job using OIDC.
+- Grant the asset deployment role only the required bucket permissions.
+- Verify that the uploaded objects exist.
+
+When the application is ready, it will generate short-lived signed HTTPS URLs
+using credentials supplied by the ECS instance RAM Role.
+
+The browser loads images directly from OSS using these URLs.
+Generate browser-facing URLs using the public OSS endpoint, not an internal endpoint.
+
+Never send permanent cloud credentials to the browser.
+
+User uploads, image processing, and CDN configuration are outside scope.
+
+### Expected Output
+
+```text
+Private application image bucket ready with sample images
+```
+
+---
+
+## Phase 4 - Deploy ECS and Install Docker
 
 ### Goal
 
@@ -301,7 +378,7 @@ Resources and configuration:
 
 - Two ECS instances across availability zones
 - EIPs and outbound connectivity
-- Required instance RAM Roles
+- Instance RAM Roles
 - Docker Engine and Docker Compose
 - Restricted inbound access
 
@@ -324,7 +401,7 @@ Two ECS instances ready for application deployment
 
 ---
 
-## Phase 4 - Configure ALB
+## Phase 5 - Configure ALB
 
 ### Goal
 
@@ -351,39 +428,35 @@ ALB routes traffic to healthy ECS backends
 
 ---
 
-## Phase 5 - Build the Sample Application
+## Phase 6 - Build the Sample Application
 
 ### Goal
 
-Start with a minimal application before adding database functionality.
+Build a minimal application before adding database functionality.
 
 Stack:
 
 - Python / Flask
 - Gunicorn to run Flask inside the container
+- Plain HTML templates
 - Docker Compose
 
-Gunicorn is the application server inside the container, not an additional
+Gunicorn runs inside the application container; it is not an additional
 cloud service.
 
-Example response:
+Initial page:
 
-```json
-{
-  "message": "Hello from Alibaba Cloud",
-  "hostname": "container-hostname",
-  "environment": "sandbox",
-  "version": "git-commit-sha"
-}
-```
+- Display a greeting.
+- Display images stored in OSS.
+- Show the serving instance and application version.
 
 Requirements:
 
 - Provide a `/health` endpoint.
-- Expose the deployed version.
 - Write logs to standard output and standard error.
 - Keep secrets out of source code and images.
-- Keep persistent application data outside individual containers.
+- Keep persistent application data outside containers.
+- Use the ECS instance RAM Role to access the image bucket.
 
 ### Docker Hub
 
@@ -400,40 +473,16 @@ docker.io/<username>/<application>:<git-commit-sha>
 ### Expected Output
 
 ```text
-The same application image runs on both ECS instances
+The application runs on both ECS instances and displays OSS images
 ```
 
 ---
 
-## Phase 6 - Complete Application CI/CD
+## Phase 7 - Complete Application CI/CD
 
-Infrastructure CI/CD starts in Phase 2.
-This phase adds automated application delivery.
+### Goal
 
-### Infrastructure Workflow
-
-```text
-Pull Request
-    ↓
-Format Check → Validate → Plan for Trusted Changes
-    ↓
-Review
-
-Merge to Main
-    ↓
-Generate and Save Plan
-    ↓
-Approval
-    ↓
-Apply the Saved Plan
-```
-
-- Do not give cloud credentials to untrusted pull request code.
-- Protect plan artifacts because they can contain sensitive data.
-- Use state locking and serialize infrastructure operations.
-- Configure deployment approval protection where available.
-
-### Application Workflow
+Automate application delivery separately from infrastructure changes.
 
 ```text
 Git Push
@@ -459,11 +508,13 @@ For updates, deploy one ECS instance at a time:
 The first deployment uses a bootstrap path because no previous
 healthy application version exists.
 
-Serialize application deployments. Check Cloud Assistant command completion
-and application health before reporting success.
+Serialize application deployments. Check command completion and application
+health before reporting success.
 
 If an update fails, stop the rollout, restore the previous image
 where needed, and report the deployment as failed.
+
+Application-only changes do not require an infrastructure apply.
 
 ### Expected Output
 
@@ -473,30 +524,30 @@ Git push updates the application without recreating ECS
 
 ---
 
-## Phase 7 - Add PostgreSQL and Shared Notes
+## Phase 8 - Add PostgreSQL and Shared Notes
 
 ### Goal
 
-Connect the application to RDS PostgreSQL and build a simple shared notes board.
+Extend the application into a simple shared notes board.
 
 ### Infrastructure — Terraform
 
 - Provision an RDS PostgreSQL instance.
 - Create a database and application account.
-- Configure database permissions and private access from both ECS instances.
+- Configure permissions and private access from both ECS instances.
 - Configure backups and supported deletion protection.
-- Keep credentials out of Git and container images.
 
 Start with an affordable edition. Review database multi-AZ options
 and their cost separately from the ECS design.
 
+Keep credentials out of Git and container images.
 If Terraform manages passwords, treat the resulting state as sensitive.
 
 ### Database Initialization
 
 Store a small initialization script in `database/init.sql`.
 
-The script creates one `notes` table:
+Create one `notes` table:
 
 | Column | Purpose |
 | --- | --- |
@@ -510,30 +561,30 @@ Initialization process:
 2. Execute the script from one ECS instance through the deployment workflow.
 3. Use a controlled initialization identity to create the table and grant permissions.
 4. Use `CREATE TABLE IF NOT EXISTS` so the initial script can be rerun.
-5. Verify the table exists before deploying the database-backed application.
+5. Verify the table before deploying the database-backed application.
 
-The runtime application account needs only the required data-access permissions.
+Give the runtime account only the permissions required to read, add,
+and edit notes.
 
 No migration framework is required for the initial schema.
 `CREATE TABLE IF NOT EXISTS` does not update an existing table's structure.
 
 ### Simple Application
 
-Use Flask templates and plain HTML forms.
-No separate frontend framework is required.
-
 Features:
 
 - List shared notes.
 - Add a note.
 - Edit a note.
-- Display the serving instance and application version.
+- Display OSS images.
+- Show the serving instance and application version.
 
 Example page:
 
 ```text
 Shared Notes Board
 -------------------------------
+[Logo from OSS]
 
 New note:
 [ Hello from Alibaba Cloud   ]
@@ -546,6 +597,9 @@ Saved notes:
 Served by: ecs-a
 Version: abc1234
 ```
+
+Use Flask templates and plain HTML forms.
+No separate frontend framework is required.
 
 Both ECS instances use the same PostgreSQL database.
 For simultaneous edits, the last saved update wins.
@@ -566,7 +620,7 @@ Restrict demo access to trusted sources because editing has no login protection.
 ### Expected Output
 
 ```text
-Shared notes application behind ALB
+Shared notes application with OSS images
 Two ECS instances sharing persistent data in PostgreSQL
 ```
 
@@ -592,9 +646,9 @@ ECS, EIPs, ALB, RDS, OSS, TableStore, and network traffic may incur charges.
 Use after completing and verifying the project:
 
 Built an end-to-end IaC and CI/CD platform using Terraform, GitHub Actions,
-Docker, and Alibaba Cloud. Implemented OIDC-based cloud authentication,
-remote state management, multi-AZ ECS hosting behind ALB, and automated
-container deployments for a shared notes application backed by PostgreSQL.
+Docker, and Alibaba Cloud. Implemented OIDC-based authentication, remote
+state management, multi-AZ ECS hosting behind ALB, OSS static image storage,
+and automated deployments for a PostgreSQL-backed shared notes application.
 
 ---
 
@@ -604,9 +658,12 @@ container deployments for a shared notes application backed by PostgreSQL.
 - [ ] Infrastructure is managed through Terraform and GitHub Actions.
 - [ ] Environment inputs and backend configuration are clearly separated.
 - [ ] Terraform state locking is configured and tested.
+- [ ] Application images and Terraform state use separate OSS buckets.
+- [ ] Static images are uploaded through the deployment workflow.
 - [ ] Two ECS instances run across availability zones.
-- [ ] Versioned images are stored in Docker Hub.
+- [ ] Versioned container images are stored in Docker Hub.
 - [ ] Application traffic passes through ALB.
+- [ ] The application displays images from OSS.
 - [ ] Application updates deploy one instance at a time.
 - [ ] Failed deployments are detected and rollback is tested.
 - [ ] RDS PostgreSQL is accessible privately from both ECS instances.
@@ -614,3 +671,4 @@ container deployments for a shared notes application backed by PostgreSQL.
 - [ ] Users can list, add, and edit shared notes.
 - [ ] Notes persist after application updates.
 - [ ] No routine manual infrastructure changes are required after bootstrap.
+````
