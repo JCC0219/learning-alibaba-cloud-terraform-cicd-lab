@@ -1,8 +1,7 @@
 # Alibaba Cloud IaC & CI/CD Project
+> A production-like learning project, not a production-ready platform.
 
-> This is a production-like learning project, not a production-ready platform.
-
-
+---
 
 ## Personal Learning Goal
 
@@ -16,132 +15,88 @@ Focus Areas:
 - Cloud Networking
 - Container Deployment
 - Load Balancing
+- Database Connectivity
 
-The initial goal is to complete the infrastructure and application deployment
-lifecycle. Kubernetes, databases, and advanced monitoring are outside the
-first milestone.
+The objective is to understand the complete deployment lifecycle without
+introducing Kubernetes.
 
 ---
 
 ## Goal
 
-Build a repeatable deployment pipeline using:
+Build a repeatable deployment platform using:
 
 - Terraform
 - GitHub Actions
 - GitHub OIDC and Alibaba Cloud RAM Roles
 - Docker and Docker Hub
-- Alibaba Cloud ECS
+- Two Alibaba Cloud ECS instances across availability zones
 - Alibaba Cloud ALB
 - Alibaba Cloud OSS for Terraform state
+- Alibaba Cloud TableStore for Terraform state locking
+- Alibaba Cloud RDS PostgreSQL
 
 ### Responsibilities
 
 | Tool | Responsibility |
 | --- | --- |
-| Terraform | Create and update cloud infrastructure |
-| GitHub Actions | Run infrastructure checks and application deployments |
+| Terraform | Provision and update cloud infrastructure |
+| GitHub Actions | Run infrastructure and application workflows |
 | OIDC + RAM Roles | Provide temporary Alibaba Cloud credentials |
 | Docker Hub | Store versioned application images |
-| Docker Compose | Run and update the application on ECS |
+| Docker Compose | Run the application on each ECS instance |
+| Application migrations | Create and update database tables |
 
-Terraform manages infrastructure. Application updates do not require
-recreating ECS.
-
-### Final Workflow
-
-```text
-Infrastructure Changes
-    ↓
-GitHub Actions → OIDC Authentication
-    ↓
-Terraform Validate → Plan → Approval → Apply
-
-Application Changes
-    ↓
-GitHub Actions → Test → Docker Build
-    ↓
-Push to Docker Hub
-    ↓
-Deploy to ECS → Health Check
-```
-
----
-
-## Learning Objectives
-
-### Infrastructure as Code
-
-- Terraform workflow
-- Resource dependencies and outputs
-- Remote state and state locking
-- Terraform modules when reuse is needed
-
-### CI/CD
-
-- GitHub Actions workflows
-- OIDC authentication
-- Least-privilege RAM Roles
-- Pull request validation and deployment approval
-- Image versioning and basic rollback
-
-### Alibaba Cloud
-
-- VPC
-- VSwitch
-- Security Group
-- ECS
-- EIP
-- ALB
-- OSS Backend
-
-### Containerization
-
-- Dockerfile
-- Docker Build
-- Docker Hub
-- Docker Compose
-- Port mapping and environment variables
-- Container lifecycle
+Infrastructure changes and application releases are separate workflows.
+Updating application code does not require recreating ECS.
 
 ---
 
 ## Target Architecture
 
 ```text
-                  Internet
-                     |
-                     v
-                 Public ALB
-                     |
-                     v
-                ECS Instance
-                     |
-                     v
-              Docker Container
-                     |
-                     v
-              Sample Application
+                       Internet
+                           |
+                           v
+                       Public ALB
+                           |
+               +-----------+-----------+
+               |                       |
+        Availability Zone A     Availability Zone B
+               |                       |
+             ECS A                   ECS B
+               |                       |
+        Docker Application      Docker Application
+               |                       |
+               +-----------+-----------+
+                           |
+                    Private Connection
+                           |
+                           v
+                    RDS PostgreSQL
 
-ECS → EIP → Docker Hub
+ECS A / ECS B → EIPs → Docker Hub
 
-Terraform → OSS Remote State
+Terraform → OSS State + TableStore Locking
 ```
 
-### Initial Network Design
+### Initial Design
 
-- ECS uses a VSwitch with public connectivity and an EIP.
-- Configure the routing required for public outbound access.
-- No NAT Gateway is planned for the initial version.
-- ECS uses its EIP to pull images from Docker Hub.
-- Users access the application through ALB.
+- Create two ECS instances in different supported availability zones.
+- Use small instance sizes appropriate for the application.
+- Each ECS has an EIP and the routing needed for public outbound access.
+- No NAT Gateway is planned.
+- Public application traffic enters through ALB.
 - Restrict ECS application ports to the required ALB backend traffic.
-- Prefer Cloud Assistant for administration.
-- Restrict any temporary SSH access to a trusted source IP.
-- Provision the VSwitches and availability zones required by ALB.
+- Prefer Cloud Assistant for administration and deployment.
+- Keep PostgreSQL accessible through its private endpoint only.
+- OSS is used only for Terraform state.
 
-The initial version uses one ECS instance. It is not highly available,
-and application updates may cause brief downtime.
+Multi-AZ initially applies to ECS and ALB. RDS availability depends on
+the selected edition and deployment configuration.
+
+Two small ECS instances do not automatically guarantee high availability.
+Each instance must have enough capacity to serve the application alone.
 
 ---
 
@@ -150,17 +105,26 @@ and application updates may cause brief downtime.
 ```text
 project/
 ├── terraform/
-│   ├── bootstrap/          # OIDC, CI roles, remote-state infrastructure
-│   └── sandbox/            # Network, ECS, and ALB
+│   ├── bootstrap/
+│   │   ├── main.tf
+│   │   ├── variables.tf
+│   │   ├── outputs.tf
+│   │   ├── provider.tf
+│   │   ├── bootstrap.tfvars.example
+│   │   └── backend.bootstrap.hcl.example
+│   └── sandbox/
 │       ├── main.tf
 │       ├── variables.tf
 │       ├── outputs.tf
 │       ├── provider.tf
-│       └── backend.tf
+│       ├── backend.tf
+│       ├── sandbox.tfvars.example
+│       └── backend.sandbox.hcl.example
 ├── app/
 │   ├── app.py
 │   ├── requirements.txt
-│   └── Dockerfile
+│   ├── Dockerfile
+│   └── migrations/
 ├── compose.yml
 ├── scripts/
 │   └── deploy.sh
@@ -170,92 +134,179 @@ project/
         └── deploy.yml
 ```
 
-Bootstrap and sandbox use separate Terraform states.
+Bootstrap and sandbox use separate state keys.
 
-Do not commit credentials, private keys, Terraform state, saved plans,
-or secret variable files. Commit the Terraform dependency lock file.
+Commit Terraform dependency lock files.
+Do not commit credentials, private keys, state files, saved plans,
+or secret variable files.
 
 ---
 
-## Phase 1 - Build Core Network
+## Phase 1 - Bootstrap Authentication and Remote State
 
 ### Goal
 
-Provision networking resources using Terraform.
+Prepare everything GitHub Actions needs before deploying application infrastructure.
 
-Resources:
+Create through Terraform:
 
-- VPC
-- VSwitches
-- Security Group and rules
+- GitHub OIDC Provider in Alibaba Cloud RAM
+- CI RAM Roles and permission policies
+- Private OSS bucket for Terraform state
+- TableStore instance and locking table
 
-Terraform resources:
+### First-Time Setup
 
 ```text
-alicloud_vpc
-alicloud_vswitch
-alicloud_security_group
+Authorized Administrator Identity
+    ↓
+Run Bootstrap Terraform Locally
+    ↓
+Create OIDC, RAM Roles, OSS, and TableStore
+    ↓
+Migrate Bootstrap State to OSS
+    ↓
+Configure GitHub Actions
+    ↓
+Deploy Sandbox Resources through OIDC
 ```
+
+The first bootstrap run uses local state because the backend does not exist yet.
+After creating it, configure the OSS backend and migrate the bootstrap state.
+
+Keep local state secure during this process. Do not commit it.
+
+### Authentication
+
+```text
+GitHub Actions OIDC Token
+    ↓
+RAM Validates Issuer, Audience, and Subject
+    ↓
+Assume RAM Role
+    ↓
+Temporary STS Credentials
+    ↓
+Terraform
+```
+
+Requirements:
+
+- Restrict trust to the intended repository and branch or GitHub Environment.
+- Use least-privilege permissions.
+- Prefer separate plan, apply, and application deployment roles.
+- Avoid long-lived Alibaba Cloud AccessKeys in GitHub.
+- Do not let routine sandbox deployment modify its own CI permissions.
+
+### Remote State
+
+- Enable OSS encryption and versioning.
+- Restrict access to state and locking resources.
+- Configure TableStore locking and verify it works.
+- Use separate keys for bootstrap and sandbox state.
+- Keep backend resources outside routine sandbox teardown.
 
 ### Expected Output
 
 ```text
-Network and security rules ready
+OIDC authentication working
+Remote state and locking ready
 ```
 
 ---
 
-## Phase 2 - Deploy ECS
+## Phase 2 - Terraform Variables and Core Network
 
 ### Goal
 
-Provision an ECS instance with an EIP.
+Prepare environment configuration and provision networking through GitHub Actions.
 
-Tasks:
+### Variable Files
 
-- Choose the region, operating system, and instance size.
-- Configure public outbound connectivity.
-- Restrict inbound access.
-- Verify administrative access through Cloud Assistant.
-- Verify connectivity to Docker Hub.
+Use `sandbox.tfvars` for non-secret infrastructure inputs.
 
-### Expected Output
+Example:
 
-```text
-ECS ready for container deployment
+```hcl
+project_name = "alibaba-devops-lab"
+environment  = "sandbox"
+region       = "<selected-region>"
+
+availability_zones = [
+  "<zone-a>",
+  "<zone-b>",
+]
+
+ecs_instance_type = "<supported-instance-type>"
 ```
 
----
+Validate instance availability in both zones before choosing a type.
 
-## Phase 3 - Install Docker
+Use a separate backend configuration file for:
 
-### Goal
+- OSS bucket and region
+- State prefix and key
+- TableStore endpoint and locking table
 
-Run a container manually before automating deployment.
+Backend configuration does not read values from `tfvars`.
 
-Install:
-
-- Docker Engine
-- Docker Compose plugin
-
-Test:
+Example commands from the sandbox directory:
 
 ```bash
-docker run -d --name nginx-test -p 80:80 nginx
+terraform init -backend-config=backend.sandbox.hcl
+terraform plan -var-file=sandbox.tfvars -out=tfplan
+terraform apply tfplan
 ```
 
-Validate locally on ECS. For temporary browser testing through the EIP,
-allow access only from a trusted source IP.
+Do not pass `-var-file` again when applying a saved plan.
 
-Remove the test container afterward.
+Non-secret environment configuration may be committed.
+Keep secrets in protected secret storage, not in committed `tfvars`
+or backend configuration files.
 
-Once verified, automate Docker installation through ECS initialization
-configuration. Use initialization for server setup, not routine app releases.
+### Network Resources
+
+- VPC
+- VSwitches across two availability zones
+- Security Groups and rules
 
 ### Expected Output
 
 ```text
-Container running successfully on ECS
+Repeatable environment configuration and multi-AZ network ready
+```
+
+---
+
+## Phase 3 - Deploy ECS and Install Docker
+
+### Goal
+
+Provision two ECS instances and prepare them for container deployment.
+
+Resources and configuration:
+
+- Two ECS instances across availability zones
+- EIPs and outbound connectivity
+- Required instance RAM Roles
+- Docker Engine and Docker Compose
+- Restricted inbound access
+
+Use ECS initialization configuration to install Docker automatically.
+
+Validate:
+
+- Initialization completes successfully.
+- Cloud Assistant can execute administrative commands.
+- Both instances can pull images from Docker Hub.
+- A test container runs on each instance.
+
+Remove test containers before deploying the application.
+
+### Expected Output
+
+```text
+Two ECS instances ready for application deployment
 ```
 
 ---
@@ -264,56 +315,40 @@ Container running successfully on ECS
 
 ### Goal
 
-Expose the application through an Application Load Balancer.
+Route public traffic to both ECS instances.
 
 Resources:
 
-- Public ALB
+- Public ALB across supported availability zones
 - Server Group
-- ECS backend registration
+- ECS backend registrations
 - Listener
 - Health Check
 
-Terraform resources include:
+Validate HTTP routing first.
 
-```text
-alicloud_alb_load_balancer
-alicloud_alb_server_group
-alicloud_alb_listener
-```
-
-Learning Focus:
-
-- Layer 7 load balancing
-- Listener configuration
-- Backend registration
-- Health checks
-
-Validate HTTP routing first. Add a domain and certificate for HTTPS
-before handling real credentials or sensitive data.
+Add a domain, certificate, and HTTPS listener before handling
+real credentials or sensitive data.
 
 ### Expected Output
 
 ```text
-ALB → ECS → Application
+ALB routes traffic to healthy ECS backends
 ```
 
 ---
 
-## Phase 5 - Build Sample Application
+## Phase 5 - Build the Sample Application
 
 ### Goal
 
-Deploy a minimal containerized application without a database.
+Start with a minimal application before adding database functionality.
 
-Recommended Stack:
+Stack:
 
 - Python / Flask
-- A production WSGI server such as Gunicorn to run Flask
+- Gunicorn to run Flask inside the container
 - Docker Compose
-
-Gunicorn runs the Python application inside the container; it is not
-an additional cloud service.
 
 Example response:
 
@@ -326,149 +361,90 @@ Example response:
 }
 ```
 
-Application requirements:
+Requirements:
 
 - Provide a `/health` endpoint.
 - Expose the deployed version.
 - Write logs to standard output and standard error.
 - Keep secrets out of source code and images.
-- Remain stateless for the initial milestone.
+- Keep application state outside individual containers.
 
 ### Docker Hub
-
-Use your own Docker Hub repository:
 
 ```text
 docker.io/<username>/<application>:<git-commit-sha>
 ```
 
-- Build images in GitHub Actions.
 - Tag images with the Git commit SHA.
-- Deploy a specific image digest.
+- Deploy by image digest.
 - Use a scoped access token for pushes.
 - For private repositories, use separate read-only pull credentials on ECS.
-- Retain the previous deployed digest for rollback.
+- Keep the previous image digest for rollback.
 
 ### Expected Output
 
 ```text
-Versioned application reachable through ALB
+The same application image runs on both ECS instances
 ```
 
 ---
 
-## Phase 6 - Terraform Backend and CI Identity
+## Phase 6 - Complete Application CI/CD
 
-### Goal
-
-Prepare remote state and secure authentication before enabling CI/CD.
-
-### OSS Backend
-
-```hcl
-terraform {
-  backend "oss" {}
-}
-```
-
-Requirements:
-
-- Dedicated OSS state bucket
-- Restricted access
-- Encryption and versioning
-- Configured and tested state locking using the supported backend mechanism
-
-An OSS bucket alone does not configure state locking.
-
-### OIDC Authentication
-
-```text
-GitHub Actions OIDC Token
-    ↓
-Alibaba Cloud RAM Role
-    ↓
-Temporary STS Credentials
-    ↓
-Terraform
-```
-
-Requirements:
-
-- Restrict trust to the intended repository and branch or GitHub Environment.
-- Configure matching audience and subject conditions.
-- Use least-privilege permissions.
-- Prefer separate plan and apply roles.
-- Give application deployment only the permissions it needs.
-- Avoid long-lived Alibaba Cloud AccessKeys in GitHub.
-
-Bootstrap these resources once using an authorized administrator identity.
-Bootstrap can also use Terraform; retain its state securely.
-
-If earlier phases used local state, migrate it to the remote backend before CI/CD.
-
-### Expected Output
-
-```text
-Remote state ready and GitHub Actions authenticating through OIDC
-```
-
----
-
-## Phase 7 - GitHub Actions CI/CD
+Infrastructure CI/CD starts in Phase 2.
+This phase adds automated application delivery.
 
 ### Infrastructure Workflow
 
-Pull Request:
-
 ```text
-Terraform Format Check
+Pull Request
     ↓
-Terraform Validate
-    ↓
-Terraform Plan for Trusted Changes
+Format Check → Validate → Plan for Trusted Changes
     ↓
 Review
-```
 
-Merge to Main:
-
-```text
-Generate and Save Terraform Plan
+Merge to Main
+    ↓
+Generate and Save Plan
     ↓
 Approval
     ↓
 Apply the Saved Plan
 ```
 
-- Do not expose cloud credentials to untrusted pull request code.
+- Do not give cloud credentials to untrusted pull request code.
 - Protect plan artifacts because they can contain sensitive data.
-- Serialize infrastructure operations and enable state locking.
-- Use deployment approval protection where available for the repository.
+- Use state locking and serialize infrastructure operations.
+- Configure deployment approval protection where available.
 
 ### Application Workflow
 
 ```text
 Git Push
     ↓
-Application Tests
+Test Application
     ↓
-Docker Build
+Build Image and Push to Docker Hub
     ↓
-Push to Docker Hub
+Deploy through Cloud Assistant
     ↓
-Execute Deployment through Cloud Assistant
-    ↓
-ECS Pulls Image and Updates Container
-    ↓
-Health Check
+Health Checks through ALB
 ```
 
-- Wait for ECS initialization to complete before the first deployment.
-- Check command completion and application health.
-- Restore the previous image if an update fails.
-- Report failed deployments even if rollback succeeds.
-- Serialize application deployments.
-- Do not run infrastructure apply for application-only changes.
+For updates, deploy one ECS instance at a time:
+
+1. Verify the other instance is healthy.
+2. Remove the target from traffic and allow connections to drain.
+3. Pull and start the new image.
+4. Verify local readiness.
+5. Return the target to ALB and wait until healthy.
+6. Repeat for the second instance.
+
+The first deployment uses a bootstrap path because no previous
+healthy application version exists.
+
+If an update fails, stop the rollout, restore the previous image
+where needed, and report the deployment as failed.
 
 ### Expected Output
 
@@ -478,48 +454,58 @@ Git push updates the application without recreating ECS
 
 ---
 
-## Future Enhancements
+## Phase 7 - Add RDS PostgreSQL
 
-These are not required for the initial milestone.
+### Goal
 
-### RDS PostgreSQL
+Extend the application with a small database-backed feature.
 
-- Provision a database using Terraform.
-- Connect through the RDS private endpoint.
-- Start with a simple connection test.
-- Add a small feature such as creating and listing messages.
-- Manage schema changes through application migrations.
+Terraform provisions:
 
-### OSS Application Storage
+- RDS PostgreSQL instance
+- Database and application account
+- Required private network access configuration
+- Backup settings and supported deletion protection
 
-- Use a separate bucket from Terraform state.
-- Store uploaded files or static assets.
-- Grant application access through an ECS instance RAM Role.
+Start with an affordable edition. Review multi-AZ database options
+and their cost separately from the ECS design.
 
-### Other Improvements
+### Application Integration
 
-- Infrastructure security scanning
-- Additional environments
-- Two ECS instances and rolling deployments
-- Monitoring and centralized logs
-- Private ECS networking with a planned outbound path
-- Alibaba Cloud ACR if a regional registry becomes useful
+1. Verify private connectivity from both ECS instances.
+2. Inject database connection settings securely.
+3. Run a simple `SELECT 1` connection test.
+4. Add a feature for creating and listing messages.
+5. Manage table changes through application migrations.
 
-Kubernetes remains outside the initial scope.
+Run each migration once per release, not independently on both ECS instances.
+Use backward-compatible schema changes for rolling deployments.
+
+Keep database credentials out of Git and images.
+If Terraform manages passwords, treat the resulting state as sensitive.
+
+Application rollback does not automatically undo database migrations.
+
+### Expected Output
+
+```text
+Both application instances share data through private RDS connectivity
+```
 
 ---
 
 ## Cost and Cleanup
 
-ECS, EIP, ALB, OSS, and network traffic may incur charges.
+ECS, EIPs, ALB, RDS, OSS, TableStore, and network traffic may incur charges.
 
-- Review regional pricing before provisioning.
+- Review regional prices before provisioning.
 - Verify Docker Hub connectivity in the selected region.
-- Add paid resources only when needed.
+- Choose small but sufficient instance sizes.
 - Configure budget alerts.
-- Review Terraform plans before applying changes.
-- Destroy unused sandbox resources intentionally.
-- Manage bootstrap and remote-state resources separately from sandbox cleanup.
+- Review destructive Terraform plans carefully.
+- Back up required database data before teardown.
+- Destroy sandbox resources separately from bootstrap resources.
+- Retain the state backend until all dependent infrastructure is managed safely.
 
 ---
 
@@ -527,25 +513,24 @@ ECS, EIP, ALB, OSS, and network traffic may incur charges.
 
 Use after completing and verifying the project:
 
-Built an end-to-end Infrastructure-as-Code and application deployment
-pipeline using Terraform, GitHub Actions, Docker, and Alibaba Cloud.
-Used OIDC-based authentication to provision VPC, ECS, Security Groups,
-and ALB, with automated versioned container deployments through Docker Hub.
+Built an end-to-end IaC and CI/CD platform using Terraform, GitHub Actions,
+Docker, and Alibaba Cloud. Implemented OIDC-based cloud authentication,
+remote state management, multi-AZ ECS application hosting behind ALB,
+and automated container deployments with private PostgreSQL connectivity.
 
 ---
 
 ## Success Criteria
 
-- [ ] Infrastructure is managed through Terraform.
-- [ ] GitHub Actions authenticates to Alibaba Cloud using OIDC.
-- [ ] Infrastructure changes follow plan, review, and apply.
-- [ ] Terraform state is stored remotely with locking configured and tested.
-- [ ] Application images are versioned and stored in Docker Hub.
-- [ ] The application runs inside Docker on ECS.
-- [ ] User traffic passes through ALB.
-- [ ] Git push updates the application without recreating ECS.
+- [ ] OIDC and remote state are configured before sandbox deployment.
+- [ ] Infrastructure is managed through Terraform and GitHub Actions.
+- [ ] Environment inputs and backend configuration are clearly separated.
+- [ ] Terraform state locking is configured and tested.
+- [ ] Two ECS instances run across availability zones.
+- [ ] Versioned images are stored in Docker Hub.
+- [ ] Application traffic passes through ALB.
+- [ ] Application updates deploy one instance at a time.
 - [ ] Failed deployments are detected and rollback is tested.
+- [ ] RDS PostgreSQL is accessible privately from both ECS instances.
+- [ ] Database migrations run through a controlled release step.
 - [ ] No routine manual infrastructure changes are required after bootstrap.
-
-PostgreSQL, application file storage, and monitoring are not required
-to complete the initial milestone.
