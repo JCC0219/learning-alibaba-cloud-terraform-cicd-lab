@@ -87,6 +87,73 @@ The final application is a simple shared notes board:
 
 ---
 
+## Before You Start
+
+One-time setup before Phase 1. No cloud resources are created here.
+
+GitHub repository settings:
+
+- [ ] `.gitignore` excludes `.terraform/`, `*.tfstate*`, plan files,
+      `*.tfvars` (except `*.tfvars.example`), and `.env`.
+- [ ] Settings → Environments → `sandbox`: required reviewer = yourself,
+      deployment branches = `main` only.
+- [ ] Settings → Actions → General → fork pull request approval:
+      **Require approval for all external contributors**.
+- [ ] Settings → Branches: protect `main` so changes require a pull request
+      (do this before Phase 2).
+
+Alibaba Cloud account:
+
+- [ ] Budget alert configured.
+- [ ] Region chosen (Hong Kong or Singapore avoids ICP filing and
+      Docker Hub connectivity issues).
+
+Warm-up (10 minutes, recommended for first-time GitHub Actions users):
+
+```yaml
+# .github/workflows/hello.yml
+on: push                      # when: every push
+jobs:
+  hello:
+    runs-on: ubuntu-latest    # where: a temporary GitHub-hosted Linux machine
+    steps:
+      - run: echo "Hello"     # what: run this command
+```
+
+Push it, open the **Actions** tab, and read the run log. Delete the file afterwards.
+
+Two rules for every workflow in this project:
+
+- Trigger pull request workflows with `on: pull_request`.
+  Never use `pull_request_target`: it gives fork PRs your secrets and
+  ignores the fork approval setting.
+- Always use `runs-on: ubuntu-latest`. Never use self-hosted runners.
+
+---
+
+## Daily Workflow
+
+From Phase 2 onward, every change goes through a branch and a pull request:
+
+```bash
+git checkout -b phase2-network        # 1. new branch
+# ... edit code ...
+git add . ; git commit -m "Add VPC"
+git push -u origin phase2-network     # 2. push the branch
+# 3. open a PR on GitHub → read the plan comment → merge
+# 4. approve the apply job in the Actions tab
+```
+
+A typical study session:
+
+```text
+Run infra.yml (apply, approve)  →  study and practice  →  run destroy.yml (approve)
+```
+
+Bootstrap resources are never destroyed between sessions.
+
+---
+
 ## Glossary
 
 | Term | Meaning in this project |
@@ -375,6 +442,7 @@ project/
 └── .github/
     └── workflows/
         ├── infra.yml
+        ├── destroy.yml
         ├── drift.yml
         └── deploy.yml
 ```
@@ -510,7 +578,8 @@ not credentials; OIDC trust conditions decide who can use them.
 ### Public Repository Safety
 
 - Require approval for workflow runs from external contributors' fork PRs.
-- Never use `pull_request_target` or self-hosted runners.
+- Never use `pull_request_target` or self-hosted runners. `pull_request_target`
+  runs with your secrets and is not covered by the fork approval setting.
 - Protect `main` with branch protection.
 - Logs and artifacts are public: never `echo` secrets, mark Terraform values
   `sensitive`, and never upload plan or state files as artifacts.
@@ -776,7 +845,9 @@ Prepare a few static images for the application without adding upload features.
 - Enable encryption and block anonymous public access.
 - Prepare an ECS instance RAM Role with read access to application images only.
 - Write bucket and RAM policies with `jsonencode()`.
-- Add `lifecycle { prevent_destroy = true }` to the bucket.
+- Set `force_destroy = true` so the daily destroy also removes the images.
+- Practice `lifecycle { prevent_destroy = true }` in Break It on Purpose,
+  then remove it so the daily destroy keeps working.
 
 ### Image Deployment — GitHub Actions (not Terraform)
 
@@ -803,7 +874,8 @@ User uploads, image processing, and CDN configuration are outside scope.
 
 ### Break It on Purpose
 
-1. Try to destroy the bucket and see `prevent_destroy` stop it.
+1. Add `prevent_destroy`, try to destroy the bucket, and see it stop you.
+   Remove it afterwards.
 2. Upload a file by hand, then run `plan`. Terraform shows no change,
    because it only tracks resources it manages, not the files inside.
 
@@ -1071,8 +1143,9 @@ Extend the application into a simple shared notes board.
 - Provision an RDS PostgreSQL instance in the DB VSwitches.
 - Create the `notes` database and the `notes_app` account.
 - Allow access only from the app VSwitch CIDRs (RDS whitelist).
-- Configure backups and supported deletion protection.
-- Add `lifecycle { prevent_destroy = true }`.
+- Configure backups. Control deletion protection with a variable
+  (`false` in sandbox so the daily destroy works).
+- Use pay-as-you-go billing.
 
 Start with an affordable edition. Review database multi-AZ options
 and their cost separately from the ECS design.
@@ -1177,7 +1250,8 @@ Restrict demo access to trusted sources because editing has no login protection.
 1. Run `terraform state pull` and find the password in plain text.
    This is why state is treated as a secret.
 2. Add an output for the password without `sensitive = true` and read the error.
-3. Try to destroy RDS and see `prevent_destroy` stop it.
+3. Add `prevent_destroy` to RDS, try to destroy it, see it stop you,
+   then remove it again.
 
 ### Expected Output
 
@@ -1287,8 +1361,34 @@ Sandbox destroyed and rebuilt from code only
 ## Cost and Cleanup
 
 ECS, NAT Gateway, EIPs, ALB, RDS, OSS, TableStore, SLS, and network traffic
-may incur charges. The NAT Gateway and ALB bill hourly even when idle,
-so destroy the sandbox when not in use.
+may incur charges. NAT Gateway, ALB, and RDS bill hourly even when idle,
+so destroy the sandbox at the end of every study session.
+
+### Destroy-Friendly Sandbox
+
+The sandbox is designed to be destroyed and rebuilt often:
+
+- Use **pay-as-you-go (PostPaid)** billing for every resource. Subscription
+  resources are not refunded on destroy and may block deletion.
+- Set `force_destroy = true` on the image bucket so destroy also removes
+  the uploaded images (the deploy workflow uploads them again).
+- Control RDS deletion protection with a variable
+  (`deletion_protection = var.rds_deletion_protection`, `false` in sandbox).
+- `lifecycle { prevent_destroy = true }` **blocks `terraform destroy`** and
+  cannot be switched by a variable. Add it only during the Break It on
+  Purpose exercises in Phases 3 and 8, then remove it.
+- Each rebuild gets a new ALB DNS name, NAT EIP, self-signed certificate,
+  and an empty database. Read the new ALB address from `terraform output`.
+- A full rebuild can take a while (RDS and ALB are the slowest).
+  Add resources phase by phase so early phases stay cheap and fast.
+
+### `destroy.yml`
+
+- Manual trigger only (`workflow_dispatch`), never on a schedule.
+- Runs in environment `sandbox`, so it waits for your approval.
+- Runs `terraform destroy` in `terraform/sandbox` only. Bootstrap is never touched.
+
+### Checklist
 
 - Review regional prices before provisioning.
 - Verify Docker Hub connectivity in the selected region.
@@ -1296,10 +1396,9 @@ so destroy the sandbox when not in use.
 - Use a pay-as-you-go TableStore instance; lock rows cost almost nothing.
 - Configure budget alerts.
 - Review destructive Terraform plans carefully.
-- Back up required database data before teardown.
 - Destroy sandbox resources separately from bootstrap resources.
-- Retain the state bucket and lock table until all dependent infrastructure
-  is managed safely.
+- Retain the state bucket and lock table until the project is finished.
+- When the project is finished: destroy sandbox, then destroy bootstrap.
 
 ---
 
@@ -1329,7 +1428,8 @@ Terraform:
 - [ ] Inputs use typed variables with validation; no hard-coded IDs.
 - [ ] Zone resources use `for_each`.
 - [ ] ECS user data comes from `templatefile`.
-- [ ] `prevent_destroy` blocks deleting the image bucket and RDS.
+- [ ] `prevent_destroy` was shown to block destroy, then removed for daily teardown.
+- [ ] The sandbox can be destroyed with `destroy.yml` without touching bootstrap.
 - [ ] The DB password is a sensitive variable and never appears in Git or logs.
 - [ ] Code refactored into modules with a zero-change plan using `moved`.
 - [ ] A console-created resource adopted with an `import` block.
