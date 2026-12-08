@@ -93,20 +93,21 @@ One-time setup before Phase 1. No cloud resources are created here.
 
 GitHub repository settings:
 
-- [ ] `.gitignore` excludes `.terraform/`, `*.tfstate*`, plan files,
+- [x] `.gitignore` excludes `.terraform/`, `*.tfstate*`, plan files,
       `*.tfvars` (except `*.tfvars.example`), and `.env`.
-- [ ] Settings → Environments → `sandbox`: required reviewer = yourself,
-      deployment branches = `main` only.
-- [ ] Settings → Actions → General → fork pull request approval:
-      **Require approval for all external contributors**.
+- [x] Environment `sandbox`: required reviewer = yourself (self-review
+      allowed), admin bypass off, deployment branches = selected branch
+      `main` (not "Protected branches only"), no secrets or variables yet.
+- [x] Actions → General: require approval for all external contributors;
+      default workflow permissions = read-only; do not allow Actions to
+      create or approve PRs.
 - [ ] Settings → Branches: protect `main` so changes require a pull request
       (do this before Phase 2).
 
 Alibaba Cloud account:
 
-- [ ] Budget alert configured.
-- [ ] Region chosen (Hong Kong or Singapore avoids ICP filing and
-      Docker Hub connectivity issues).
+- [x] Region and zones chosen (examples use `cn-shanghai`, zones
+      `cn-shanghai-m` and `cn-shanghai-n`). No custom domain, so no ICP filing.
 
 Warm-up (10 minutes, recommended for first-time GitHub Actions users):
 
@@ -584,7 +585,6 @@ not credentials; OIDC trust conditions decide who can use them.
 - Logs and artifacts are public: never `echo` secrets, mark Terraform values
   `sensitive`, and never upload plan or state files as artifacts.
 - Pass a secret only to the step that needs it (`env:` on the step).
-- Configure an Alibaba Cloud budget alert as a final safeguard.
 
 A fork cannot touch the Alibaba Cloud account: its OIDC `sub` names a
 different repository, fork PRs receive no secrets, and the apply role
@@ -616,9 +616,9 @@ Example `backend.sandbox.hcl`:
 bucket              = "<state-bucket>"
 prefix              = "sandbox"
 key                 = "terraform.tfstate"
-region              = "<selected-region>"
+region              = "cn-shanghai"
 encrypt             = true
-tablestore_endpoint = "https://<instance-name>.<selected-region>.ots.aliyuncs.com"
+tablestore_endpoint = "https://<instance-name>.cn-shanghai.ots.aliyuncs.com"
 tablestore_table    = "terraform_state_lock"
 ```
 
@@ -700,12 +700,12 @@ Example:
 ```hcl
 project_name = "alibaba-devops-lab"
 environment  = "sandbox"
-region       = "<selected-region>"
+region       = "cn-shanghai"
 
 # One entry per zone. Resources use for_each over this map.
 zones = {
-  a = { zone_id = "<zone-a>", alb_cidr = "10.0.0.0/24", app_cidr = "10.0.10.0/24", db_cidr = "10.0.20.0/24" }
-  b = { zone_id = "<zone-b>", alb_cidr = "10.0.1.0/24", app_cidr = "10.0.11.0/24", db_cidr = "10.0.21.0/24" }
+  a = { zone_id = "cn-shanghai-m", alb_cidr = "10.0.0.0/24", app_cidr = "10.0.10.0/24", db_cidr = "10.0.20.0/24" }
+  b = { zone_id = "cn-shanghai-n", alb_cidr = "10.0.1.0/24", app_cidr = "10.0.11.0/24", db_cidr = "10.0.21.0/24" }
 }
 
 ecs_instance_type = "<supported-instance-type>"
@@ -1394,7 +1394,6 @@ The sandbox is designed to be destroyed and rebuilt often:
 - Verify Docker Hub connectivity in the selected region.
 - Choose small but sufficient instance sizes.
 - Use a pay-as-you-go TableStore instance; lock rows cost almost nothing.
-- Configure budget alerts.
 - Review destructive Terraform plans carefully.
 - Destroy sandbox resources separately from bootstrap resources.
 - Retain the state bucket and lock table until the project is finished.

@@ -1,6 +1,0 @@
-on: push                      # when: every push
-jobs:
-  hello:
-    runs-on: ubuntu-latest    # where: a temporary GitHub-hosted Linux machine
-    steps:
-      - run: echo "Hello"     # what: run this command
